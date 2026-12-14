@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'before_market/**'
+      - 'common/**'
       - '.github/workflows/before-market.yml'
   workflow_dispatch:
 
@@ -33,7 +34,7 @@ jobs:
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
-          context: ./before_market
+          context: .
           file: ./before_market/Dockerfile
           push: true
           provenance: false
