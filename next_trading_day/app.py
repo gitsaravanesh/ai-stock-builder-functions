@@ -1,10 +1,9 @@
 import json
 import math
 import os
-import re
 import time
-from datetime import date, datetime, time as clock_time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date
+
 
 import boto3
 import numpy as np
@@ -13,6 +12,20 @@ import yfinance as yf
 from botocore.config import Config
 from ta.momentum import RSIIndicator
 from ta.trend import SMAIndicator, MACD
+
+from common import direction as consistency
+from common.market_session import (
+    IST,
+    SESSION_COMPLETE_AFTER,
+    bar_dates,
+    date_prefix,
+    download_daily,
+    index_date,
+    ist_now,
+    latest_completed_session,
+    session_move,
+    sessions_with_quorum,
+)
 
 # Preliminary after-close pass. It does not replace before_market and it does
 # not write stock_ai_report.json, which after_market evaluates.
@@ -24,17 +37,19 @@ BEDROCK_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "us.amazon.nova-2-lite-v1:0")
 # A 1% loss is change_percent <= -1. A positive env value is treated as a loss magnitude.
 DROP_THRESHOLD = -abs(float(os.getenv("DROP_THRESHOLD", "-1.0")))
 MAX_STOCKS = max(1, int(os.getenv("MAX_STOCKS", "5")))
-HISTORY_PERIOD = os.getenv("HISTORY_PERIOD", "5y")
+HISTORY_YEARS = max(1, int(os.getenv("HISTORY_YEARS", "5")))
 BEDROCK_MAX_TOKENS = int(os.getenv("BEDROCK_MAX_TOKENS", "2000"))
 HISTORY_LOOKBACK_DAYS = max(7, int(os.getenv("HISTORY_LOOKBACK_DAYS", "15")))
 # Do not screen a partial download as if the rest of the index did not trade.
 MIN_SESSION_BARS = max(1, int(os.getenv("MIN_SESSION_BARS", "40")))
 REPORT_FILENAME = os.getenv("REPORT_FILENAME", "next_trading_day_report.json")
 DATASET_FILENAME = os.getenv("DATASET_FILENAME", "next_trading_day_dataset.json")
-LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
-# NSE cash market closes 15:30 IST. 15:45 leaves a short publish buffer.
-# Target invoke time is 16:00 IST so the report is ready around then.
-EARLIEST_RUN = clock_time(15, 45)
+LOCAL_TIMEZONE = IST
+# NSE cash market closes 15:30 IST; common.market_session treats today's
+# session as completed from 15:45. Target invoke time is 16:00 IST.
+EARLIEST_RUN = SESSION_COMPLETE_AFTER
+PROBABILITY_KEY = "probability_positive_percent"
+MOVE_KEY = "expected_next_day_move_percent"
 RETRY_WAIT_SECONDS = int(os.getenv("RETRY_WAIT_SECONDS", "60"))
 
 # ============================ NIFTY 50 UNIVERSE ============================
@@ -103,20 +118,8 @@ def json_dumps(data):
     return json.dumps(data, indent=2, ensure_ascii=False, default=str, allow_nan=False)
 
 
-def now_ist():
-    return datetime.now(LOCAL_TIMEZONE)
-
-
-def date_prefix(value):
-    return value.strftime("%Y/%m/%d")
-
-
-def index_date(index_value):
-    ts = pd.Timestamp(index_value)
-    if ts.tzinfo is not None:
-        # Yahoo daily bars are exchange-local. Keep that wall-clock date.
-        ts = ts.tz_localize(None)
-    return ts.date()
+def now_ist(as_of=None):
+    return ist_now(as_of)
 
 
 def screening_rule(drop_threshold=DROP_THRESHOLD):
@@ -130,7 +133,7 @@ def resolve_session_date(event):
     raw = event.get("session_date") if isinstance(event, dict) else None
     if raw:
         return date.fromisoformat(str(raw))
-    return now_ist().date()
+    return now_ist(event.get("as_of") if isinstance(event, dict) else None).date()
 
 
 def session_ready(now, session_date, allow_open_session=False):
@@ -173,60 +176,41 @@ def select_losers(snapshot, drop_threshold=DROP_THRESHOLD, max_stocks=MAX_STOCKS
     return candidates[:max_stocks]
 
 # ============================ MARKET DATA ============================
-def _closes_by_date(history):
-    if history is None or history.empty or "Close" not in history.columns:
-        return []
-    by_date = {}
-    for index_value, row in history.iterrows():
-        close = safe_float(row.get("Close"))
-        if close is None or close <= 0:
-            continue
-        volume = safe_float(row.get("Volume")) if "Volume" in history.columns else None
-        by_date[index_date(index_value)] = (close, 0 if volume is None else int(volume))
-    return sorted(by_date.items())
-
-
-def session_move(history, session_date):
-    """Today's close versus the previous available session, not the previous calendar day."""
-    closes = _closes_by_date(history)
-    actual = next((item for item in closes if item[0] == session_date), None)
-    previous = [item for item in closes if item[0] < session_date]
-    if actual is None or not previous:
-        return None
-    previous_date, (previous_close, _previous_volume) = previous[-1]
-    actual_date, (close, volume) = actual
-    if previous_close <= 0:
-        return None
-    change = ((close - previous_close) / previous_close) * 100
-    return {
-        "session_date": actual_date.isoformat(),
-        "previous_session_date": previous_date.isoformat(),
-        "previous_close": round(previous_close, 2),
-        "close": round(close, 2),
-        "change_percent": round(change, 2),
-        "change_percent_raw": change,
-        "volume": volume,
-    }
-
-
 def download_session_history(ticker, session_date):
-    start_date = session_date - timedelta(days=HISTORY_LOOKBACK_DAYS)
-    end_date = session_date + timedelta(days=1)
-    return yf.Ticker(ticker).history(
-        start=start_date.isoformat(),
-        end=end_date.isoformat(),
-        interval="1d",
-        auto_adjust=True,
-        actions=False,
-    )
+    return download_daily(ticker, session_date, lookback_days=HISTORY_LOOKBACK_DAYS, yf_module=yf)
 
 
-def get_session_snapshot(session_date):
-    print("\n[1] Downloading today's session closes...")
-    snapshot, missing, failed = [], [], []
+def get_session_snapshot(session_date, now=None, explicit_session=False):
+    """Download every ticker through ``session_date`` and score that session.
+
+    ``completed_session`` is the shared helper's answer (common.market_session)
+    for the latest completed session, using dates on which at least
+    MIN_SESSION_BARS tickers have a bar. Rows are only built when it equals
+    ``session_date``; otherwise today's close is not (yet) available.
+    """
+    now = now_ist(now)
+    print(f"\n[1] Downloading session closes through {session_date.isoformat()}...")
+    histories, failed, date_lists = {}, [], []
     for ticker in NIFTY_50:
         try:
             history = download_session_history(ticker, session_date)
+            histories[ticker] = history
+            date_lists.append(bar_dates(history))
+        except Exception as exc:
+            print(f"ERROR downloading {ticker}: {exc}")
+            failed.append(ticker)
+
+    full_sessions = sessions_with_quorum(date_lists, MIN_SESSION_BARS)
+    if explicit_session:
+        completed = session_date if session_date in full_sessions else latest_completed_session(
+            [d for d in full_sessions if d < session_date], now)
+    else:
+        completed = latest_completed_session(full_sessions, now, include_today=True)
+    print(f"Latest completed session (shared helper): {completed}")
+
+    snapshot, missing = [], []
+    if completed == session_date:
+        for ticker, history in histories.items():
             move = session_move(history, session_date)
             if move is None:
                 print(f"Skipping {ticker}: no completed bar for {session_date.isoformat()}")
@@ -235,11 +219,10 @@ def get_session_snapshot(session_date):
             move["ticker"] = ticker
             snapshot.append(move)
             print(f"{ticker:20} {move['change_percent']:7.2f}%")
-        except Exception as exc:
-            print(f"ERROR downloading {ticker}: {exc}")
-            failed.append(ticker)
+    else:
+        missing = list(histories)
     print(
-        f"Session scan: {len(snapshot)} with today's bar; "
+        f"Session scan: {len(snapshot)} with the session bar; "
         f"{len(missing)} missing; {len(failed)} failed"
     )
     return {
@@ -248,6 +231,7 @@ def get_session_snapshot(session_date):
         "missing_bar": len(missing),
         "failed": len(failed),
         "failed_tickers": failed,
+        "completed_session": completed.isoformat() if completed else None,
     }
 
 # ============================ HISTORICAL PREVIEW ============================
@@ -339,12 +323,10 @@ def summarise_history(history, drop_threshold=DROP_THRESHOLD):
     }
 
 
-def get_historical_preview(ticker):
+def get_historical_preview(ticker, session_date):
     print(f"\n[3] Historical preview: {ticker}")
     try:
-        history = yf.Ticker(ticker).history(
-            period=HISTORY_PERIOD, interval="1d", auto_adjust=True, actions=False
-        )
+        history = download_daily(ticker, session_date, lookback_days=365 * HISTORY_YEARS + 2, yf_module=yf)
     except Exception as exc:
         print(f"Historical download failed for {ticker}: {exc}")
         return {"error": f"Historical data download failed: {exc}"}
@@ -362,90 +344,93 @@ def get_company_name(ticker):
     return ticker.removesuffix(".NS")
 
 # ============================ BEDROCK ============================
-def parse_model_json(text):
-    text = (text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start >= 0 and end > start:
-            return json.loads(text[start:end + 1])
-        raise
+OUTLOOK_TOOL = {
+    "toolSpec": {
+        "name": "submit_next_session_outlook",
+        "description": "Submit the preliminary next-session outlook for one stock.",
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {
+                "ticker": {"type": "string"},
+                "company": {"type": "string"},
+                PROBABILITY_KEY: {"type": "number", "description": "Chance (0-100) that the next session close is above today's close. Must agree with the expected move: below 50 if the move is negative, above 50 if positive, 50 if zero."},
+                MOVE_KEY: {"type": "number", "description": "Expected percentage move from today's close to the next session close."},
+                "expected_range_low_percent": {"type": "number"},
+                "expected_range_high_percent": {"type": "number"},
+                "reason": {"type": "string"},
+                "key_risk": {"type": "string"},
+            },
+            "required": [PROBABILITY_KEY, MOVE_KEY, "expected_range_low_percent",
+                         "expected_range_high_percent", "reason", "key_risk"],
+        }},
+    }
+}
+
+SYSTEM_PROMPT = f"""
+You are an equity research analysis agent, not a market oracle. Use only supplied evidence;
+do not invent news, prices, financial figures, or facts. This is a preliminary after-close
+check, not a full research note. Estimate whether the next NSE session close will be above
+today's close. Be conservative; a one-day drop does not mean the stock must bounce.
+Answer by calling the submit_next_session_outlook tool.
+
+{consistency.CONSISTENCY_RULE}
+"""
 
 
 def outlook_from_model(parsed):
-    """Yes/no increase call is derived from probability so it cannot contradict it."""
+    """Direction comes from the expected move (see common.direction), never from the model."""
     if not isinstance(parsed, dict):
         raise ValueError("Bedrock response was not a JSON object")
-    probability = safe_float(parsed.get("probability_positive_percent"))
-    if probability is None or not 0 <= probability <= 100:
-        raise ValueError("Missing or invalid probability_positive_percent")
-    will_increase = probability >= 50.0
+    if "predicted_direction" not in parsed or parsed.get("predicted_direction") not in consistency.DIRECTIONS:
+        consistency.apply_direction(parsed, PROBABILITY_KEY, MOVE_KEY)
+    probability = safe_float(parsed.get(PROBABILITY_KEY))
+    direction = parsed["predicted_direction"]
     low = safe_float(parsed.get("expected_range_low_percent"))
     high = safe_float(parsed.get("expected_range_high_percent"))
     if low is None or high is None or low > high:
         low = high = None
     reason = str(parsed.get("reason") or "").strip() or None
     key_risk = str(parsed.get("key_risk") or "").strip() or None
-    return {
-        "will_increase": will_increase,
-        "predicted_direction": "POSITIVE" if will_increase else "NEGATIVE",
-        "probability_positive_percent": round(probability, 2),
+    outlook = {
+        "will_increase": direction == consistency.UP,
+        "predicted_direction": direction,
+        PROBABILITY_KEY: round(probability, 2),
+        "probability_adjusted": bool(parsed.get("probability_adjusted")),
         "confidence": "HIGH" if probability >= 60 or probability <= 40 else "LOW",
-        "verdict": "INCREASE" if will_increase else "DECREASE",
-        "expected_next_day_move_percent": round_or_none(parsed.get("expected_next_day_move_percent")),
+        "verdict": {consistency.UP: "INCREASE", consistency.DOWN: "DECREASE"}.get(direction, "FLAT"),
+        MOVE_KEY: round_or_none(parsed.get(MOVE_KEY)),
         "expected_range_low_percent": round_or_none(low),
         "expected_range_high_percent": round_or_none(high),
         "reason": reason,
         "key_risk": key_risk,
     }
+    if parsed.get("probability_adjusted"):
+        outlook["original_probability_percent"] = parsed.get("original_probability_percent")
+    if parsed.get("consistency_retry"):
+        outlook["consistency_retry"] = True
+    return outlook
 
 
-def analyze_with_bedrock(record):
+def analyze_with_bedrock(record, bedrock_client=None):
     ticker = record["ticker"]
     print(f"\n[4] Preliminary Bedrock outlook: {ticker}")
-    system_prompt = """
-You are an equity research analysis agent, not a market oracle. Use only supplied evidence;
-do not invent news, prices, financial figures, or facts. This is a preliminary after-close
-check, not a full research note. Estimate whether the next NSE session close will be above
-today's close. Be conservative; a one-day drop does not mean the stock must bounce.
-Return only valid JSON.
-"""
     user_prompt = f"""
 Today's NSE session is closed. Using ONLY the supplied data, estimate whether the next
 session close is above today's close.
 
 {json_dumps(record)}
 
-Return a JSON object with exactly these fields:
-{{
-  "ticker": "...",
-  "company": "...",
-  "probability_positive_percent": 0,
-  "expected_next_day_move_percent": 0,
-  "expected_range_low_percent": 0,
-  "expected_range_high_percent": 0,
-  "reason": "...",
-  "key_risk": "..."
-}}
-probability_positive_percent is the chance the next session close is above today's close, from 0 to 100.
-expected_next_day_move_percent is the estimated percentage move from today's close.
+{PROBABILITY_KEY} is the chance the next session close is above today's close, from 0 to 100.
+{MOVE_KEY} is the estimated percentage move from today's close.
 expected_range_low_percent must be less than or equal to expected_range_high_percent.
 Do not give a probability of 90 or above unless the evidence is exceptionally strong.
 This is experimental research, not financial advice.
 """
-    response = bedrock.converse(
-        modelId=BEDROCK_MODEL_ID,
-        system=[{"text": system_prompt}],
-        messages=[{"role": "user", "content": [{"text": user_prompt}]}],
-        inferenceConfig={"maxTokens": BEDROCK_MAX_TOKENS, "temperature": 0.1},
+    parsed = consistency.ask_consistent(
+        bedrock_client or bedrock, BEDROCK_MODEL_ID, SYSTEM_PROMPT, user_prompt, OUTLOOK_TOOL,
+        BEDROCK_MAX_TOKENS, PROBABILITY_KEY, MOVE_KEY,
     )
-    content = response["output"]["message"]["content"]
-    text = "".join(block.get("text", "") for block in content if "text" in block)
-    return outlook_from_model(parse_model_json(text))
+    return outlook_from_model(parsed)
 
 # ============================ REPORT ============================
 def build_candidate(snapshot_item, company, historical, outlook, status, error=None):
@@ -513,6 +498,7 @@ def build_report(session_date, scan, eligible_count, candidates):
         "stocks_with_outlook": with_outlook,
         "stocks_partial": sum(1 for item in candidates if item.get("status") == "PARTIAL"),
         "stocks_failed": sum(1 for item in candidates if item.get("status") == "FAILED"),
+        "probabilities_adjusted": sum(1 for item in candidates if item.get("probability_adjusted")),
         "candidates": candidates,
     }
 
@@ -534,8 +520,8 @@ def _skip(session_date, reason, scan=None):
     return result
 
 
-def _scan_until_complete(session_date):
-    scan = get_session_snapshot(session_date)
+def _scan_until_complete(session_date, now, explicit_session):
+    scan = get_session_snapshot(session_date, now, explicit_session)
     if scan["with_bar"] >= MIN_SESSION_BARS or RETRY_WAIT_SECONDS <= 0:
         return scan
     print(
@@ -543,16 +529,16 @@ def _scan_until_complete(session_date):
         f"Waiting {RETRY_WAIT_SECONDS}s for today's close to publish..."
     )
     time.sleep(RETRY_WAIT_SECONDS)
-    return get_session_snapshot(session_date)
+    return get_session_snapshot(session_date, now, explicit_session)
 
 
-def analyse_candidate(candidate):
+def analyse_candidate(candidate, session_date, now=None):
     ticker = candidate["ticker"]
     company = get_company_name(ticker)
     print("\n" + "=" * 38 + f"\nPreliminary outlook {company} ({ticker})\n" + "=" * 38)
-    historical = get_historical_preview(ticker)
+    historical = get_historical_preview(ticker, session_date)
     model_input = {
-        "analysis_timestamp": now_ist().isoformat(),
+        "analysis_timestamp": now_ist(now).isoformat(),
         "ticker": ticker,
         "company": company,
         "session": {key: value for key, value in candidate.items() if key != "change_percent_raw"},
@@ -571,19 +557,23 @@ def analyse_candidate(candidate):
 
 def main(event=None):
     event = event if isinstance(event, dict) else {}
+    now = now_ist(event.get("as_of"))
     session_date = resolve_session_date(event)
+    explicit_session = bool(event.get("session_date"))
     allow_open = event.get("allow_open_session") is True
     print("\n" + "=" * 46 + "\n    NEXT TRADING DAY PRELIMINARY SCAN\n" + "=" * 46)
-    print(f"India time: {now_ist().isoformat()}")
+    print(f"India time: {now.isoformat()}")
     print(f"Session date: {session_date.isoformat()}")
     print(f"Drop threshold: {DROP_THRESHOLD:.2f}%")
     print(f"Maximum candidates: {MAX_STOCKS}")
 
-    ready, reason = session_ready(now_ist(), session_date, allow_open_session=allow_open)
+    ready, reason = session_ready(now, session_date, allow_open_session=allow_open)
     if not ready:
         return _skip(session_date, reason)
 
-    scan = _scan_until_complete(session_date)
+    # allow_open_session is a manual override: treat the session as explicit so
+    # the 15:45 completion rule does not apply.
+    scan = _scan_until_complete(session_date, now, explicit_session or allow_open)
     if scan["with_bar"] < MIN_SESSION_BARS:
         return _skip(
             session_date,
@@ -620,7 +610,7 @@ def main(event=None):
     dataset, candidates = [], []
     for candidate in selected:
         try:
-            model_input, row = analyse_candidate(candidate)
+            model_input, row = analyse_candidate(candidate, session_date, now)
             dataset.append(model_input)
             candidates.append(row)
         except Exception as exc:

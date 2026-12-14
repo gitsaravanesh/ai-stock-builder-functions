@@ -172,9 +172,24 @@ def get_reference_and_actual_close(ticker, evaluation_date):
 # PER-STOCK EVALUATION
 # ============================================================
 
-def evaluate_candidate(candidate, evaluation_date):
+DIRECTIONS = ("UP", "DOWN", "FLAT")
+
+
+def actual_direction_of(actual_return):
+    if actual_return > 0:
+        return "UP"
+    if actual_return < 0:
+        return "DOWN"
+    return "FLAT"
+
+
+def evaluate_candidate(candidate, evaluation_date, report_drop_session=None):
     ticker = candidate.get("ticker") or "UNKNOWN"
     company = candidate.get("company") or ticker
+    # The report's own call. Never re-derived here: the morning Lambda sets it
+    # from the expected move, and the UI shows the same field.
+    predicted_direction = str(candidate.get("predicted_direction") or "").upper() or None
+    drop_session = candidate.get("drop_session_date") or report_drop_session
 
     probability = safe_float(
         candidate.get("next_day_probability_positive_percent")
@@ -197,7 +212,16 @@ def evaluate_candidate(candidate, evaluation_date):
         "expected_range_high_percent": range_high,
         "overall_score": candidate.get("overall_score"),
         "verdict": candidate.get("verdict"),
+        "predicted_direction": predicted_direction,
+        "probability_adjusted": bool(candidate.get("probability_adjusted")),
+        "drop_session_date": drop_session,
     }
+    if candidate.get("probability_adjusted"):
+        result["original_probability_percent"] = safe_float(candidate.get("original_probability_percent"))
+
+    if predicted_direction not in DIRECTIONS:
+        result["error"] = "Missing or invalid predicted_direction in the prediction report"
+        return result
 
     if probability is None or not 0 <= probability <= 100:
         result["error"] = "Missing or invalid next_day_probability_positive_percent"
@@ -218,30 +242,18 @@ def evaluate_candidate(candidate, evaluation_date):
 
         actual_return = ((actual_close - reference_close) / reference_close) * 100
 
-        if actual_return > 0:
-            actual_direction = "POSITIVE"
-            actual_outcome = 1.0
-        elif actual_return < 0:
-            actual_direction = "NEGATIVE"
-            actual_outcome = 0.0
-        else:
-            actual_direction = "FLAT"
-            actual_outcome = 0.0
+        actual_direction = actual_direction_of(actual_return)
+        actual_outcome = 1.0 if actual_direction == "UP" else 0.0
 
-        # The expected move sign decides the direction; probability only breaks a zero-move tie.
-        if expected_move > 0:
-            predicted_direction = "POSITIVE"
-        elif expected_move < 0:
-            predicted_direction = "NEGATIVE"
-        else:
-            predicted_direction = "POSITIVE" if probability >= 50.0 else "NEGATIVE"
-
-        # A flat actual result is neither a positive nor negative direction.
-        # Keep direction_correct null rather than marking it as a false call.
+        # A FLAT prediction is no call, and a flat close is neither up nor
+        # down: keep direction_correct null rather than scoring either.
         direction_correct = (
-            None if actual_direction == "FLAT"
+            None if "FLAT" in (actual_direction, predicted_direction)
             else predicted_direction == actual_direction
         )
+        reference_date = prices["reference_date"].isoformat()
+        # Did the morning report analyse the session this evaluation measures from?
+        timing_ok = None if not drop_session else str(drop_session)[:10] == reference_date
 
         move_error = actual_return - expected_move
         inside_range = range_low <= actual_return <= range_high
@@ -249,13 +261,13 @@ def evaluate_candidate(candidate, evaluation_date):
 
         result.update({
             "status": "SUCCESS",
-            "reference_date": prices["reference_date"].isoformat(),
+            "reference_date": reference_date,
+            "timing_ok": timing_ok,
             "actual_date": prices["actual_date"].isoformat(),
             "reference_close": reference_close,
             "actual_close": actual_close,
             "actual_return_percent": actual_return,
             "actual_direction": actual_direction,
-            "predicted_direction": predicted_direction,
             "direction_correct": direction_correct,
             "expected_move_error_percent": move_error,
             "absolute_move_error_percent": abs(move_error),
@@ -282,6 +294,7 @@ def build_evaluation_report(prediction_report, evaluation_date, results, predict
         if item.get("direction_correct") is not None
     ]
     correct = sum(1 for item in directional if item["direction_correct"])
+    timing_checked = [item for item in successful if isinstance(item.get("timing_ok"), bool)]
     incorrect = len(directional) - correct
 
     def average(values):
@@ -331,6 +344,11 @@ def build_evaluation_report(prediction_report, evaluation_date, results, predict
             if range_hits else None
         ),
         "average_probability_squared_error": average(brier_scores),
+        "no_call_predictions": sum(1 for item in successful if item.get("predicted_direction") == "FLAT"),
+        "probabilities_adjusted": sum(1 for item in results if item.get("probability_adjusted")),
+        "drop_session_date": prediction_report.get("drop_session_date"),
+        "timing_ok": (all(item["timing_ok"] for item in timing_checked) if timing_checked else None),
+        "timing_mismatches": sum(1 for item in timing_checked if not item["timing_ok"]),
         "results": results,
     }
 
@@ -372,6 +390,11 @@ def main():
             }
         raise
 
+    if prediction_report.get("status") == "ERROR":
+        message = f"Morning report is an error report ({prediction_report.get('error')}); nothing to evaluate."
+        print(f"SKIPPED: {message}")
+        return {"status": "SKIPPED", "message": message, "prediction_key": prediction_key}
+
     candidates = prediction_report.get("ranked_candidates", [])
     if not isinstance(candidates, list):
         raise ValueError("Prediction report ranked_candidates must be a list")
@@ -389,7 +412,9 @@ def main():
             continue
         ticker = candidate.get("ticker", "UNKNOWN")
         print(f"\nEvaluating {ticker}...")
-        results.append(evaluate_candidate(candidate, evaluation_date))
+        results.append(evaluate_candidate(
+            candidate, evaluation_date, prediction_report.get("drop_session_date")
+        ))
 
     # Every stock lacking today's bar means no session was evaluated, not that
     # every prediction failed. Don't write a misleading evaluation.json.

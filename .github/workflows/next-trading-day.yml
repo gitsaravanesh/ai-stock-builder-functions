@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'next_trading_day/**'
+      - 'common/**'
       - '.github/workflows/next-trading-day.yml'
   workflow_dispatch:
 
@@ -33,7 +34,7 @@ jobs:
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
-          context: ./next_trading_day
+          context: .
           file: ./next_trading_day/Dockerfile
           push: true
           provenance: false
@@ -44,12 +45,12 @@ jobs:
       - name: Deploy image to Lambda
         run: |
           aws lambda update-function-code \
-            --function-name stock-next-day-function \
+            --function-name next-trading-day \
             --image-uri ${{ steps.login-ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:next-trading-day-${{ github.sha }} \
             --region ${{ vars.AWS_REGION }}
 
       - name: Wait for Lambda update
         run: |
           aws lambda wait function-updated \
-            --function-name stock-next-day-function \
+            --function-name next-trading-day \
             --region ${{ vars.AWS_REGION }}
