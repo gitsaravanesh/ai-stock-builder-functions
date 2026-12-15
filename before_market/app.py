@@ -7,17 +7,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-import boto3
-import feedparser
-import numpy as np
-import pandas as pd
-import requests
-import yfinance as yf
-from botocore.config import Config
-from ta.momentum import RSIIndicator
-from ta.trend import SMAIndicator, MACD
-
+# yfinance, pandas, numpy, ta, requests, feedparser and boto3 are imported
+# lazily (see get_yf / aws_client and the functions that use them). Importing
+# them at module scope pushed stock-function's init past Lambda's 10 s limit
+# ("INIT_REPORT ... Status: timeout").
 from common import direction as consistency
+from common import drop_session as evening
 from common.market_session import (
     IST,
     date_prefix,
@@ -31,12 +26,22 @@ from common.market_session import (
     sessions_with_quorum,
 )
 
-# Lambda's filesystem is read-only except /tmp; the yfinance cache cannot
-# write under /home/sbx_user1051.
-try:
-    yf.set_tz_cache_location("/tmp/yfinance")
-except Exception as exc:
-    print(f"Could not configure yfinance cache location: {exc}")
+yf = None  # the yfinance module once loaded; tests replace it with a fake
+
+
+def get_yf():
+    global yf
+    if yf is None:
+        import yfinance
+
+        # Lambda's filesystem is read-only except /tmp; the yfinance cache cannot
+        # write under /home/sbx_user1051.
+        try:
+            yfinance.set_tz_cache_location("/tmp/yfinance")
+        except Exception as exc:
+            print(f"Could not configure yfinance cache location: {exc}")
+        yf = yfinance
+    return yf
 
 # ============================ CONFIGURATION ============================
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
@@ -49,11 +54,13 @@ HISTORY_YEARS = max(1, int(os.getenv("HISTORY_YEARS", "5")))
 MAX_NEWS = max(1, int(os.getenv("MAX_NEWS", "10")))
 HTTP_TIMEOUT_SECONDS = int(os.getenv("HTTP_TIMEOUT_SECONDS", "15"))
 BEDROCK_MAX_TOKENS = int(os.getenv("BEDROCK_MAX_TOKENS", "4000"))
-# The drop session can be at most this many calendar days old. Longer means
-# the price data is stale, not that NSE was shut.
+# Yahoo fallback only: the drop session can be at most this many calendar days
+# old. Longer means the price data is stale, not that NSE was shut.
 MAX_SESSION_GAP_DAYS = int(os.getenv("MAX_SESSION_GAP_DAYS", "6"))
 LOCAL_TIMEZONE = IST
-NEXT_DAY_REPORT_FILENAME = "next_trading_day_report.json"
+# A run starting at or after the NSE open is not a fair pre-market prediction.
+MARKET_OPEN = datetime.strptime("09:15", "%H:%M").time()
+NEXT_DAY_REPORT_FILENAME = evening.EVENING_FILENAME
 REPORT_FILENAME = "stock_ai_report.json"
 DATASET_FILENAME = "stock_analysis_dataset.json"
 GOOGLE_NEWS_URL = "https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
@@ -76,12 +83,24 @@ NIFTY_50 = [
 ]
 
 # ============================ AWS CLIENTS ============================
-AWS_CONFIG = Config(retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=5, read_timeout=30)
-s3 = boto3.client("s3", region_name=AWS_REGION, config=AWS_CONFIG)
-bedrock = boto3.client("bedrock-runtime", region_name=AWS_REGION, config=AWS_CONFIG)
+_clients = {}
+
+
+def aws_client(service):
+    """boto3 client, created on first use (not at import) to keep Lambda init short."""
+    if service not in _clients:
+        import boto3
+        from botocore.config import Config
+
+        config = Config(retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=5, read_timeout=30)
+        _clients[service] = boto3.client(service, region_name=AWS_REGION, config=config)
+    return _clients[service]
 
 # ============================ GENERAL HELPERS ============================
 def clean_number(value):
+    import numpy as np
+    import pandas as pd
+
     if value is None:
         return None
     try:
@@ -123,7 +142,7 @@ class S3Store:
     def read_json(self, key):
         """The object at ``key``, or None when it does not exist."""
         try:
-            response = s3.get_object(Bucket=S3_BUCKET, Key=key)
+            response = aws_client("s3").get_object(Bucket=S3_BUCKET, Key=key)
         except Exception as exc:
             code = getattr(exc, "response", {}).get("Error", {}).get("Code")
             if code in ("NoSuchKey", "404", "NotFound"):
@@ -133,7 +152,7 @@ class S3Store:
 
     def write_json(self, data, key):
         print(f"Uploading to s3://{S3_BUCKET}/{key}")
-        s3.put_object(
+        aws_client("s3").put_object(
             Bucket=S3_BUCKET,
             Key=key,
             Body=json_dumps(data).encode("utf-8"),
@@ -165,11 +184,6 @@ class LocalStore:
 # ============================ DROP SESSION ============================
 class StaleSessionError(RuntimeError):
     """The morning run would analyse the wrong session. Nothing is published."""
-
-
-def load_previous_outlook(store, drop_session):
-    """The 16:00 IST next-trading-day report written on the drop session, if any."""
-    return store.read_json(f"{date_prefix(drop_session)}/{NEXT_DAY_REPORT_FILENAME}")
 
 
 def newer_outlook_sessions(store, drop_session, today):
@@ -246,7 +260,7 @@ def get_market_snapshot(tickers, drop_session, today):
     snapshot, failed, all_dates = [], [], []
     for ticker in tickers:
         try:
-            history = download_daily(ticker, today, yf_module=yf)
+            history = download_daily(ticker, today, yf_module=get_yf())
             all_dates.append(bar_dates(history))
             move = session_move(history, drop_session)
             if move is None:
@@ -287,10 +301,49 @@ def outlook_tickers(previous_outlook):
     )
     return [row["ticker"] for row in rows]
 
+
+def evening_snapshot(outlook, drop_session):
+    """Market-snapshot rows for the evening file's stocks, with that evening's
+    drop-session prices. Same keys and order as snapshot_row, so the stock
+    record sent to the model has the same shape as before.
+
+    Returns (rows, tickers without usable prices).
+    """
+    rows, unusable = [], []
+    candidates = sorted(
+        (row for row in outlook.get("candidates") or [] if isinstance(row, dict) and row.get("ticker")),
+        key=lambda row: row.get("drop_rank") or 999,
+    )
+    for row in candidates:
+        try:
+            close = float(row["close"])
+            previous_close = float(row["previous_close"])
+        except (KeyError, TypeError, ValueError):
+            close = previous_close = None
+        if not close or not previous_close or close <= 0 or previous_close <= 0:
+            print(f"Skipping {row['ticker']}: evening file has no close/previous_close")
+            unusable.append(row["ticker"])
+            continue
+        change_raw = ((close - previous_close) / previous_close) * 100
+        change = row.get("change_percent")
+        rows.append({
+            "ticker": row["ticker"],
+            "market_data_date": drop_session.isoformat(),
+            "drop_session_date": drop_session.isoformat(),
+            "previous_session_date": row.get("previous_session_date"),
+            "previous_close": round(previous_close, 2),
+            "current_close": round(close, 2),
+            "change_percent": change if isinstance(change, (int, float)) else round(change_raw, 2),
+            "change_percent_raw": change_raw,
+            "volume": row.get("volume"),
+        })
+        print(f"{row['ticker']:20} {rows[-1]['change_percent']:7.2f}% ({drop_session}, evening file)")
+    return rows, unusable
+
 # ============================ COMPANY NAME ============================
 def get_company_name(ticker):
     try:
-        info = yf.Ticker(ticker).info
+        info = get_yf().Ticker(ticker).info
         name = info.get("longName") or info.get("shortName")
         if name:
             return str(name)
@@ -301,9 +354,14 @@ def get_company_name(ticker):
 # ============================ HISTORICAL ANALYSIS ============================
 def get_historical_analysis(ticker, drop_session):
     """History up to and including the drop session (explicit IST range, no period=)."""
+    import numpy as np
+    import pandas as pd
+    from ta.momentum import RSIIndicator
+    from ta.trend import SMAIndicator, MACD
+
     print(f"\n[3] Historical analysis: {ticker}")
     try:
-        history = download_daily(ticker, drop_session, lookback_days=365 * HISTORY_YEARS + 2, yf_module=yf)
+        history = download_daily(ticker, drop_session, lookback_days=365 * HISTORY_YEARS + 2, yf_module=get_yf())
     except Exception as exc:
         print(f"Historical download failed for {ticker}: {exc}")
         return {"error": f"Historical data download failed: {exc}"}
@@ -375,6 +433,9 @@ def get_historical_analysis(ticker, drop_session):
 
 # ============================ NEWS ============================
 def get_news(ticker, company_name):
+    import feedparser
+    import requests
+
     print(f"\n[4] News search: {company_name}")
     url = GOOGLE_NEWS_URL.format(query=quote(f'"{company_name}" stock OR shares'))
     try:
@@ -421,7 +482,7 @@ def get_fundamentals(ticker):
         "recommendationKey", "numberOfAnalystOpinions",
     ]
     try:
-        info = yf.Ticker(ticker).info
+        info = get_yf().Ticker(ticker).info
         return {field: clean_number(info.get(field)) for field in fields}
     except Exception as exc:
         print(f"Fundamental error for {ticker}: {exc}")
@@ -513,7 +574,7 @@ research, not financial advice.
 """
     try:
         result = consistency.ask_consistent(
-            bedrock_client or bedrock, BEDROCK_MODEL_ID, SYSTEM_PROMPT, user_prompt, REPORT_TOOL,
+            bedrock_client or aws_client("bedrock-runtime"), BEDROCK_MODEL_ID, SYSTEM_PROMPT, user_prompt, REPORT_TOOL,
             BEDROCK_MAX_TOKENS, PROBABILITY_KEY, MOVE_KEY,
         )
         result.setdefault("ticker", ticker)
@@ -523,14 +584,17 @@ research, not financial advice.
         result["drop_session_date"] = stock_record.get("drop_session_date")
         result["market_data_date"] = snapshot.get("market_data_date")
         result["change_percent"] = snapshot.get("change_percent")
+        # The 16:00 evaluation measures from this close (not Yahoo's).
+        result["drop_session_close"] = snapshot.get("current_close")
+        result["previous_close"] = snapshot.get("previous_close")
         return result
     except Exception as exc:
         print(f"Bedrock error for {ticker}: {exc}")
         return {"ticker": ticker, "company": stock_record.get("company", ticker), "error": str(exc)}
 
 # ============================ FINAL REPORT ============================
-def report_header(now, drop_session, source, stocks_scanned, stocks_eligible):
-    return {
+def report_header(now, drop_session, source, stocks_scanned, stocks_eligible, run_info):
+    header = {
         "status": "SUCCESS",
         "generated_at": now.isoformat(),
         "timezone": "Asia/Kolkata",
@@ -544,6 +608,20 @@ def report_header(now, drop_session, source, stocks_scanned, stocks_eligible):
         "stocks_requested": MAX_STOCKS,
         "model": BEDROCK_MODEL_ID,
         "warning": "Experimental research model. Not financial advice.",
+    }
+    header.update(run_info)
+    return header
+
+
+def run_info(now, drop_session_source, yahoo_latest, drop_session):
+    """Report fields describing how the drop session was chosen and when the run started."""
+    return {
+        "drop_session_source": drop_session_source,
+        "yahoo_latest_session": yahoo_latest.isoformat() if yahoo_latest else None,
+        # True when Yahoo's latest completed ^NSEI bar is older than the drop session
+        # (normal at 07:30 IST). A warning only.
+        "yahoo_lagging": (yahoo_latest is None or yahoo_latest < drop_session) if drop_session else None,
+        "generated_after_open": now.time() >= MARKET_OPEN,
     }
 
 
@@ -563,8 +641,8 @@ def create_final_report(header, results, analysed_tickers):
     return report
 
 
-def error_report(now, reason, problems=None, drop_session=None):
-    return {
+def error_report(now, reason, problems=None, drop_session=None, extra=None):
+    report = {
         "status": "ERROR",
         "generated_at": now.isoformat(),
         "timezone": "Asia/Kolkata",
@@ -576,6 +654,17 @@ def error_report(now, reason, problems=None, drop_session=None):
         "ranked_candidates": [],
         "warning": "No picks were published because the price data failed a freshness check.",
     }
+    report.update(extra or {})
+    return report
+
+
+def yahoo_latest_session(now):
+    """Yahoo's latest completed ^NSEI session before today, or None. Informational only."""
+    try:
+        return latest_completed_index_session(now, yf_module=get_yf())
+    except Exception as exc:
+        print(f"Yahoo ^NSEI lookup failed (warning only): {exc}")
+        return None, []
 
 # ============================ MAIN APPLICATION ============================
 def main(event=None, store=None, bedrock_client=None):
@@ -591,53 +680,84 @@ def main(event=None, store=None, bedrock_client=None):
     print(f"Bedrock model: {BEDROCK_MODEL_ID}")
     print(f"S3 bucket: {S3_BUCKET}")
 
-    drop_session, index_dates = latest_completed_index_session(now, yf_module=yf)
-    print(f"Drop session (latest completed ^NSEI session before {today}): {drop_session}")
+    # Our own 16:15 evening files decide the drop session (common.drop_session).
+    choice = evening.choose_drop_session(store.read_json, today)
+    print("Evening files, walking back from yesterday:\n  " + "\n  ".join(choice.walked))
+    yahoo_latest, index_dates = yahoo_latest_session(now)
+    drop_session = choice.session if choice.kind != evening.YAHOO_FALLBACK else yahoo_latest
+    print(f"Yahoo latest completed ^NSEI session before {today}: {yahoo_latest}")
 
-    def fail(reason, problems=None):
-        store.write_json(error_report(now, reason, problems, drop_session), f"{prefix}/{REPORT_FILENAME}")
+    def fail(reason, problems=None, extra=None):
+        info = {"generated_after_open": now.time() >= MARKET_OPEN}
+        info.update(extra or {})
+        store.write_json(error_report(now, reason, problems, drop_session, info), f"{prefix}/{REPORT_FILENAME}")
         raise StaleSessionError(reason + (": " + "; ".join(problems) if problems else ""))
 
-    if drop_session is None:
-        fail(f"No completed ^NSEI session found before {today.isoformat()}")
+    if choice.kind == evening.ERROR:
+        print(f"HELD BACK: {choice.reason}")
+        fail(choice.reason, [choice.reason], {"missing_file": choice.key, "drop_session_source": evening.EVENING_FILE})
 
-    previous_outlook = load_previous_outlook(store, drop_session)
-    newer_sessions = newer_outlook_sessions(store, drop_session, today)
-    if previous_outlook is not None:
-        tickers = outlook_tickers(previous_outlook)
-        source = f"{date_prefix(drop_session)}/{NEXT_DAY_REPORT_FILENAME}"
-        print(f"Using the {len(tickers)} stocks from the previous evening's outlook: {tickers}")
+    failed_tickers = []
+    if choice.kind == evening.EVENING_FILE:
+        source = choice.key
+        previous_outlook = choice.report
+        print(f"Drop session (from {source}): {drop_session}")
+        if yahoo_latest != drop_session:
+            print(f"WARNING: Yahoo's latest ^NSEI session is {yahoo_latest}, not {drop_session} (Yahoo lagging)")
+        candidates, failed_tickers = evening_snapshot(previous_outlook, drop_session)
+        print(f"Using the {len(candidates)} stocks from {source}: {[c['ticker'] for c in candidates]}")
+        eligible_count = previous_outlook.get("stocks_eligible", len(candidates))
+        scanned = previous_outlook.get("stocks_with_session_bar", len(candidates))
+        newer = newer_outlook_sessions(store, drop_session, today)
+        if newer:
+            problems = [
+                "The 16:15 outlook already covered newer session(s) "
+                + ", ".join(sorted(d.isoformat() for d in newer))
+                + f"; drop session {drop_session} is stale"
+            ]
+            fail(f"Drop session {drop_session} is not the previous completed session", problems,
+                 {"drop_session_source": evening.EVENING_FILE})
+        if previous_outlook.get("candidates") and not candidates:
+            fail(f"None of the stocks in {source} has drop-session prices", None,
+                 {"drop_session_source": evening.EVENING_FILE})
     else:
-        tickers = list(NIFTY_50)
+        # No evening file in the window: the old Yahoo screen, recorded as such.
+        print(f"FALLBACK to Yahoo screening: {choice.reason}")
+        print(f"Drop session (latest completed ^NSEI session before {today}): {drop_session}")
+        extra = {"drop_session_source": evening.YAHOO_FALLBACK}
+        if drop_session is None:
+            fail(f"No completed ^NSEI session found before {today.isoformat()}", None, extra)
         source = "screening"
-        print("No previous evening outlook found; screening the Nifty 50")
-
-    snapshot, failed_tickers, stock_bar_dates = get_market_snapshot(tickers, drop_session, today)
-    if source == "screening":
+        snapshot, failed_tickers, stock_bar_dates = get_market_snapshot(list(NIFTY_50), drop_session, today)
         # An empty snapshot means the data provider failed; don't disguise it as
         # a successful run with zero eligible stocks.
         if not snapshot:
-            fail("Market scan returned no valid stock data; check Yahoo Finance/network logs")
+            fail("Market scan returned no valid stock data; check Yahoo Finance/network logs", None, extra)
         candidates, eligible_count = select_candidates(snapshot)
-    else:
-        candidates, eligible_count = snapshot, previous_outlook.get("stocks_eligible", len(snapshot))
+        scanned = len(snapshot)
+        problems = drop_session_problems(
+            now, drop_session, index_dates, None, newer_outlook_sessions(store, drop_session, today),
+            candidates, stock_bar_dates,
+        )
+        if problems:
+            print("DROP SESSION CHECK FAILED:\n  " + "\n  ".join(problems))
+            fail(f"Drop session {drop_session} is not the previous completed session", problems, extra)
+        print(f"Drop session check passed: {drop_session}")
 
-    problems = drop_session_problems(
-        now, drop_session, index_dates, previous_outlook, newer_sessions,
-        candidates, stock_bar_dates, expected_tickers=tickers if source != "screening" else None,
+    header = report_header(
+        now, drop_session, source, scanned, eligible_count,
+        run_info(now, evening.EVENING_FILE if choice.kind == evening.EVENING_FILE else evening.YAHOO_FALLBACK,
+                 yahoo_latest, drop_session),
     )
-    if problems:
-        print("DROP SESSION CHECK FAILED:\n  " + "\n  ".join(problems))
-        fail(f"Drop session {drop_session} is not the previous completed session", problems)
-    print(f"Drop session check passed: {drop_session}")
-
-    header = report_header(now, drop_session, source, len(snapshot), eligible_count)
     if failed_tickers:
         header["tickers_without_drop_session_bar"] = failed_tickers
 
     if not candidates:
         report = create_final_report(header, [], [])
-        report["message"] = "Market scan completed; no stocks met the decline threshold."
+        report["message"] = (
+            f"No Nifty 50 stock fell {abs(DROP_THRESHOLD):.0f}% or more on {drop_session}; no picks today."
+            if source != "screening" else "Market scan completed; no stocks met the decline threshold."
+        )
         location = store.write_json(report, f"{prefix}/{REPORT_FILENAME}")
         print(f"No eligible stocks. Report saved to {location}")
         return report
@@ -649,6 +769,16 @@ def main(event=None, store=None, bedrock_client=None):
         except Exception as exc:
             print(f"Failed to build dataset for {candidate['ticker']}: {exc}")
         time.sleep(0.5)
+
+    # Yahoo may not have the drop-session bar in the downloaded history yet
+    # (07:30 lag). The analysis is unchanged; flag it in the report.
+    lagging_history = [
+        record["ticker"] for record in dataset
+        if ((record.get("historical") or {}).get("latest") or {}).get("date") != drop_session.isoformat()
+    ]
+    if lagging_history:
+        header["history_without_drop_session_bar"] = lagging_history
+        print(f"WARNING: Yahoo history lacks the {drop_session} bar for {lagging_history}")
 
     dataset_location = store.write_json(dataset, f"{prefix}/{DATASET_FILENAME}")
     print(f"Raw dataset stored at: {dataset_location}")
@@ -696,6 +826,7 @@ def lambda_handler(event, context):
             "date_prefix": date_prefix(parse_date(report["generated_at"])),
             "drop_session_date": report.get("drop_session_date"),
             "candidate_source": report.get("candidate_source"),
+            "drop_session_source": report.get("drop_session_source"),
             "stocks_scanned": report.get("stocks_scanned", 0),
             "stocks_eligible": report.get("stocks_eligible", 0),
             "stocks_analyzed": report.get("stocks_selected", 0),
@@ -715,7 +846,9 @@ def _cli():
     if args.dry_run:
         report = main(event, store=LocalStore(args.input_dir, args.output_dir))
         print(json.dumps({k: report.get(k) for k in (
-            "status", "drop_session_date", "market_data_date", "candidate_source", "analysed_tickers"
+            "status", "drop_session_date", "drop_session_source", "candidate_source",
+            "yahoo_latest_session", "yahoo_lagging", "generated_after_open", "analysed_tickers",
+            "history_without_drop_session_bar", "error",
         )}, indent=2))
     else:
         print(json.dumps(lambda_handler(event, None), indent=2))

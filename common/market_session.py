@@ -5,15 +5,15 @@ use these helpers, so they agree on the session they analyse.
 
 Every date here is an Asia/Kolkata calendar date. Price downloads always pass
 an explicit start/end: yfinance's ``end`` is exclusive, so ``end`` is the day
-after the last date we want. Do not use ``period=``; since the 31 Oct 2026
-image rebuild it has returned bars that end one session early when called
-before the open.
+after the last date we want.
+
+At 07:30 IST Yahoo often has not yet added the previous day's daily candle,
+with or without explicit dates, so the morning report does not use Yahoo to
+pick its drop session: see common.drop_session.
 """
 
 from datetime import date, datetime, time as clock_time, timedelta
 from zoneinfo import ZoneInfo
-
-import pandas as pd
 
 IST = ZoneInfo("Asia/Kolkata")
 NIFTY_INDEX_TICKER = "^NSEI"
@@ -39,6 +39,8 @@ def date_prefix(value):
 
 def index_date(index_value):
     """Exchange-local calendar date of a Yahoo daily bar."""
+    import pandas as pd  # imported lazily: keeps Lambda init short
+
     ts = pd.Timestamp(index_value)
     if ts.tzinfo is not None:
         ts = ts.tz_convert(IST).tz_localize(None)

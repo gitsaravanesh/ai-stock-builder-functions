@@ -21,6 +21,8 @@ LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
 PREDICTION_FILENAME = os.environ.get("PREDICTION_FILENAME", "stock_ai_report.json")
 EVALUATION_FILENAME = os.environ.get("EVALUATION_FILENAME", "evaluation.json")
 HISTORY_LOOKBACK_DAYS = max(7, int(os.environ.get("HISTORY_LOOKBACK_DAYS", "15")))
+# Log when the morning report's drop-session close and Yahoo's differ by more than this.
+REFERENCE_CLOSE_TOLERANCE_PERCENT = float(os.environ.get("REFERENCE_CLOSE_TOLERANCE_PERCENT", "0.1"))
 
 AWS_CONFIG = Config(
     retries={"max_attempts": 3, "mode": "standard"},
@@ -183,7 +185,37 @@ def actual_direction_of(actual_return):
     return "FLAT"
 
 
-def evaluate_candidate(candidate, evaluation_date, report_drop_session=None):
+def reference_close_from_report(candidate, yahoo_prices, drop_session):
+    """(reference date, reference close, source, Yahoo difference %).
+
+    The reference is the drop-session close the morning report analysed, taken
+    from that report; Yahoo supplies only today's close. Older reports without
+    drop_session_close fall back to Yahoo's previous close.
+    """
+    ticker = candidate.get("ticker") or "UNKNOWN"
+    report_close = safe_float(candidate.get("drop_session_close"))
+    yahoo_date = yahoo_prices["reference_date"]
+    yahoo_close = yahoo_prices["reference_close"]
+    if report_close is None or report_close <= 0 or not drop_session:
+        return yahoo_date.isoformat(), yahoo_close, "yahoo", None
+    drop_session = str(drop_session)[:10]
+    difference = None
+    if yahoo_date.isoformat() == drop_session and yahoo_close:
+        difference = (yahoo_close - report_close) / report_close * 100
+        if abs(difference) > REFERENCE_CLOSE_TOLERANCE_PERCENT:
+            print(
+                f"WARNING {ticker}: Yahoo's {drop_session} close {yahoo_close:.2f} differs from the "
+                f"morning report's {report_close:.2f} by {difference:+.2f}%"
+            )
+    else:
+        print(
+            f"WARNING {ticker}: Yahoo's previous session is {yahoo_date.isoformat()}, "
+            f"not the report's drop session {drop_session}; using the report's close"
+        )
+    return drop_session, report_close, "morning_report", difference
+
+
+def evaluate_candidate(candidate, evaluation_date, report_drop_session=None, generated_after_open=False):
     ticker = candidate.get("ticker") or "UNKNOWN"
     company = candidate.get("company") or ticker
     # The report's own call. Never re-derived here: the morning Lambda sets it
@@ -237,7 +269,9 @@ def evaluate_candidate(candidate, evaluation_date, report_drop_session=None):
 
     try:
         prices = get_reference_and_actual_close(ticker, evaluation_date)
-        reference_close = prices["reference_close"]
+        reference_date, reference_close, reference_source, reference_difference = (
+            reference_close_from_report(candidate, prices, drop_session)
+        )
         actual_close = prices["actual_close"]
 
         actual_return = ((actual_close - reference_close) / reference_close) * 100
@@ -251,9 +285,14 @@ def evaluate_candidate(candidate, evaluation_date, report_drop_session=None):
             None if "FLAT" in (actual_direction, predicted_direction)
             else predicted_direction == actual_direction
         )
-        reference_date = prices["reference_date"].isoformat()
-        # Did the morning report analyse the session this evaluation measures from?
-        timing_ok = None if not drop_session else str(drop_session)[:10] == reference_date
+        yahoo_reference_date = prices["reference_date"].isoformat()
+        # Did the morning report analyse the session right before today, before
+        # the open? A run at or after 09:15 IST (a late manual re-run) never
+        # counts as a fair prediction.
+        if generated_after_open:
+            timing_ok = False
+        else:
+            timing_ok = None if not drop_session else str(drop_session)[:10] == yahoo_reference_date
 
         move_error = actual_return - expected_move
         inside_range = range_low <= actual_return <= range_high
@@ -265,6 +304,11 @@ def evaluate_candidate(candidate, evaluation_date, report_drop_session=None):
             "timing_ok": timing_ok,
             "actual_date": prices["actual_date"].isoformat(),
             "reference_close": reference_close,
+            "reference_source": reference_source,
+            "yahoo_reference_date": yahoo_reference_date,
+            "yahoo_reference_close": prices["reference_close"],
+            "reference_close_difference_percent": reference_difference,
+            "generated_after_open": bool(generated_after_open),
             "actual_close": actual_close,
             "actual_return_percent": actual_return,
             "actual_direction": actual_direction,
@@ -347,6 +391,8 @@ def build_evaluation_report(prediction_report, evaluation_date, results, predict
         "no_call_predictions": sum(1 for item in successful if item.get("predicted_direction") == "FLAT"),
         "probabilities_adjusted": sum(1 for item in results if item.get("probability_adjusted")),
         "drop_session_date": prediction_report.get("drop_session_date"),
+        "drop_session_source": prediction_report.get("drop_session_source"),
+        "generated_after_open": bool(prediction_report.get("generated_after_open")),
         "timing_ok": (all(item["timing_ok"] for item in timing_checked) if timing_checked else None),
         "timing_mismatches": sum(1 for item in timing_checked if not item["timing_ok"]),
         "results": results,
@@ -413,7 +459,8 @@ def main():
         ticker = candidate.get("ticker", "UNKNOWN")
         print(f"\nEvaluating {ticker}...")
         results.append(evaluate_candidate(
-            candidate, evaluation_date, prediction_report.get("drop_session_date")
+            candidate, evaluation_date, prediction_report.get("drop_session_date"),
+            bool(prediction_report.get("generated_after_open")),
         ))
 
     # Every stock lacking today's bar means no session was evaluated, not that

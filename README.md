@@ -98,21 +98,34 @@ out. If it still conflicts, the probability is corrected in code
 
 ## Which session is analysed
 
-`common/market_session.py` decides the latest completed NSE session for both
-the morning report and the 16:00 outlook. Prices are downloaded with an explicit
-start/end in Asia/Kolkata (`end` is exclusive, so it is tomorrow), never with
-`period=`.
+Prices are downloaded with an explicit start/end in Asia/Kolkata (`end` is
+exclusive), never with `period=`.
 
-- Morning (07:30 IST): the drop session is the latest `^NSEI` session strictly
-  before today. If `<drop session>/next_trading_day_report.json` exists, the
-  morning report analyses exactly those stocks (`candidate_source`); otherwise it
-  screens the Nifty 50. Before publishing, it checks the drop session against
-  `^NSEI`, the stocks' own bars and the 16:00 outlooks. On a mismatch it writes
-  `stock_ai_report.json` with `status: "ERROR"` and fails the invocation.
-- Outlook (16:00 IST): today's session, once at least `MIN_SESSION_BARS`
-  stocks have today's bar and it is past 15:45 IST.
-- The evaluation adds `timing_ok` per result: whether the morning report's
-  `drop_session_date` equals the evaluation's `reference_date`.
+- Morning (07:30 IST): our own evening files decide the drop session, not Yahoo
+  (`common/drop_session.py`). At 07:30 Yahoo often has not added the previous
+  day's daily candle yet, even with explicit dates. Walking back from yesterday
+  for up to 10 days, the first `YYYY/MM/DD/next_trading_day_report.json` that is
+  COMPLETED for that day is the drop session (zero candidates gives a valid
+  report with no picks). A missing or SKIPPED file on a weekend or NSE holiday
+  (`common/nse_holidays.json`) is walked past; on a normal trading day the run
+  publishes `status: "ERROR"` naming the missing file and fails, never falling
+  back to older stocks. Only when no evening file exists in the window does it
+  screen with Yahoo (`drop_session_source: "yahoo_fallback"`). Stocks and
+  drop-session prices come from the evening file; history (downloaded only up
+  to the drop session), news and fundamentals are fetched at 07:30. Yahoo's
+  latest `^NSEI` date is recorded as `yahoo_latest_session` / `yahoo_lagging`
+  (warning only), and `generated_after_open` is true for runs at or after 09:15.
+- Outlook (16:15 IST): today's session, once at least `MIN_SESSION_BARS`
+  stocks have today's bar and it is past 15:45 IST (`common/market_session.py`).
+  Its report carries `status: "COMPLETED"`.
+- Evaluation (16:00 IST): the reference close is the morning report's
+  `drop_session_close`; Yahoo supplies only today's close, and differences from
+  Yahoo's reference close above 0.1% are logged. `timing_ok` is false for reports
+  with `generated_after_open: true`, otherwise whether `drop_session_date` is the
+  session right before today.
+- Add each new year's NSE holidays to `common/nse_holidays.json` from NSE's
+  circular. A weekday in a year that is not listed is never assumed to be a
+  holiday: a missing evening file then gives an ERROR report.
 
 ## Tests and local runs
 

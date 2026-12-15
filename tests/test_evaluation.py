@@ -85,3 +85,43 @@ def test_report_summarises_timing_and_adjustments(prices):
     assert report["timing_mismatches"] == 1
     assert report["probabilities_adjusted"] == 1
     assert results[0]["original_probability_percent"] == 55
+
+
+def test_reference_close_comes_from_morning_report(prices, capsys):
+    # Yahoo's 14 Dec close (199) differs from the close the morning report
+    # analysed (200) by 0.5%: measure from the report's close and log it.
+    prices(199, 202)
+    result = app.evaluate_candidate(candidate(drop_session_close=200), EVAL_DAY)
+    assert result["reference_source"] == "morning_report"
+    assert result["reference_close"] == 200
+    assert result["reference_date"] == "2026-12-14"
+    assert result["actual_return_percent"] == pytest.approx(1.0)
+    assert result["yahoo_reference_close"] == 199
+    assert result["reference_close_difference_percent"] == pytest.approx(-0.5)
+    assert "differs from the morning report's 200.00 by -0.50%" in capsys.readouterr().out
+
+
+def test_small_reference_difference_is_not_logged(prices, capsys):
+    prices(200.1, 202)
+    result = app.evaluate_candidate(candidate(drop_session_close=200), EVAL_DAY)
+    assert result["reference_close"] == 200
+    assert "WARNING" not in capsys.readouterr().out
+
+
+def test_old_reports_without_drop_session_close_use_yahoo(prices):
+    prices(100, 99)
+    result = app.evaluate_candidate(candidate(), EVAL_DAY)
+    assert result["reference_source"] == "yahoo"
+    assert result["reference_close"] == 100
+
+
+def test_report_generated_after_open_never_has_timing_ok(prices):
+    # A 10:00 IST re-run analysed the right session, but after the open.
+    prices(100, 99)
+    result = app.evaluate_candidate(candidate(drop_session_close=100), EVAL_DAY, generated_after_open=True)
+    assert result["timing_ok"] is False
+    assert result["generated_after_open"] is True
+    report = app.build_evaluation_report(
+        {"drop_session_date": "2026-12-14", "generated_after_open": True}, EVAL_DAY, [result], "k")
+    assert report["timing_ok"] is False
+    assert report["generated_after_open"] is True

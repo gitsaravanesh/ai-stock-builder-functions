@@ -473,6 +473,9 @@ def build_candidate(snapshot_item, company, historical, outlook, status, error=N
 def build_report(session_date, scan, eligible_count, candidates):
     with_outlook = sum(1 for item in candidates if item.get("status") == "SUCCESS")
     return {
+        # The 07:30 morning report takes its drop session from this file
+        # (common.drop_session) and checks this status.
+        "status": "COMPLETED",
         "generated_at": now_ist().isoformat(),
         "timezone": "Asia/Kolkata",
         "run_type": "next_trading_day",
